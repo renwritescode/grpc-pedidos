@@ -12,12 +12,28 @@ const REPORTE_N =Number(process.env.REPORTE_N?? 8_000_000)
 
 interface Pedido {
     id: string;
+    claveIdempotencia: string;
     sku: string;
     cantidad: number;
     creadoEn: string;
 }
 
+interface Reserva {
+    sku: string;
+    reservado: number;
+    restante: number;
+    reutilizada: boolean;
+}
+
+interface Trabajo {
+    sku: string;
+    cantidad: number;
+    promesa: Promise<{ pedido: Pedido; reutilizada: boolean }>;
+}
+
 const pedidos: Pedido []=[];
+const pedidosPorClave = new Map<string, Pedido>();
+const trabajosEnCurso = new Map<string, Trabajo>();
 const app= express();
 app.use(express.json());
 
@@ -32,6 +48,20 @@ app.get("/pedidos",(_req: Request, res: Response) =>{
 
 });
 
+async function reservarPedido(clave: string, sku: string, cantidad: number) {
+    const reserva = await llamar<Reserva>("Reservar", { sku, cantidad, clave_idempotencia: clave });
+    const pedido: Pedido = {
+        id: randomUUID(),
+        claveIdempotencia: clave,
+        sku,
+        cantidad,
+        creadoEn: new Date().toISOString(),
+    };
+    pedidos.push(pedido);
+    pedidosPorClave.set(clave, pedido);
+    return { pedido, reutilizada: reserva.reutilizada };
+}
+
 app.post("/pedidos",async(req: Request, res: Response )=>{
 const {sku, cantidad}= req.body??{};
 if (typeof sku !== "string" || typeof cantidad !== "number" || cantidad <=0){
@@ -39,18 +69,40 @@ if (typeof sku !== "string" || typeof cantidad !== "number" || cantidad <=0){
      return;
 
 }
+const clave = String(req.header("Idempotency-Key") ?? "").trim() || randomUUID();
+const anterior = pedidosPorClave.get(clave);
+if (anterior) {
+    if (anterior.sku !== sku || anterior.cantidad !== cantidad) {
+        res.status(409).json({ error: "CLAVE_IDEMPOTENCIA_REUTILIZADA", motivo: "la clave ya se uso con otro sku o cantidad" });
+        return;
+    }
+    res.status(200).set("Idempotent-Replayed", "true").json(anterior);
+    return;
+}
+
+let trabajo = trabajosEnCurso.get(clave);
+if (trabajo && (trabajo.sku !== sku || trabajo.cantidad !== cantidad)) {
+    res.status(409).json({ error: "CLAVE_IDEMPOTENCIA_REUTILIZADA", motivo: "la clave ya se uso con otro sku o cantidad" });
+    return;
+}
+if (!trabajo) {
+    trabajo = { sku, cantidad, promesa: reservarPedido(clave, sku, cantidad) };
+    trabajosEnCurso.set(clave, trabajo);
+}
+
 const inicio = performance.now();
 
 try {
-  await llamar("Reservar", { sku, cantidad });
-  const pedido: Pedido = { id: randomUUID(), sku, cantidad, creadoEn: new Date().toISOString() };
-  pedidos.push(pedido);
+  const { pedido, reutilizada } = await trabajo.promesa;
+  if (reutilizada) res.set("Idempotent-Replayed", "true");
   res.status(201).json(pedido);
 } catch (error) {
   const duracionMs = Math.round(performance.now() - inicio);
   const { status, cuerpo } = aHttp(error);
   console.error("[pedidos] " + cuerpo.error + ": " + cuerpo.motivo);
   res.status(status).json({ ...cuerpo, duracionMs });
+} finally {
+  trabajosEnCurso.delete(clave);
 }
 });
 
